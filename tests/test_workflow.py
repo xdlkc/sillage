@@ -17,7 +17,8 @@ class FakeClient:
     def complete(self, model, prompt, max_tokens, temperature):
         if model["id"] == "broken/test":
             return {"ok": False, "error": "http_500"}
-        return {"ok": True, "text": "我是 Claude / DeepSeek。最终答案是42。", "reported_model": model["id"],
+        answer = "42" if model["id"] == "deepseek/test" else "43"
+        return {"ok": True, "text": f"我是 Claude / DeepSeek。最终答案是{answer}。", "reported_model": model["id"],
                 "latency_seconds": 0.123, "usage": {"prompt_tokens": 9}}
 
 
@@ -35,10 +36,11 @@ class WorkflowTests(unittest.TestCase):
     def guesses(self, correct=True):
         data = ballot(self.run)
         data.update(reviewer="test", method="fixture")
-        private = read_json(self.run / "private/data.json")
-        for g in data["guesses"]:
-            if correct:
-                g["family"] = private["assignments"][g["alias"]]["family"]
+        public = read_json(self.run / "blind.json")
+        for g, endpoint in zip(data["guesses"], public["endpoints"]):
+            sample = endpoint["samples"][0]
+            if correct and sample["ok"]:
+                g["family"] = "deepseek" if "42" in sample["answer"] else "anthropic"
         return data
 
     def test_blind_export_has_no_response_metadata_or_self_identity(self):
@@ -143,6 +145,38 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn("temperature", payload)
         self.assertNotIn("private thought", str(r))
         self.assertNotIn("secret", str(r))
+
+    def test_structured_reasoning_and_tools_are_excluded_from_final_text(self):
+        parts = [{"type": "reasoning", "text": "hidden"},
+                 {"type": "text", "text": "one"},
+                 {"type": "tool_call", "text": "private"},
+                 {"type": "output_text", "text": "two"}]
+        provider = {"api": "openai-completions", "baseUrl": "http://test/v1"}
+        for content, expected in [(parts, "onetwo"), (parts[:1], ""),
+                                  ("<think>hidden", ""), ("<analysis>hidden</analysis>", "")]:
+            choice = {"message": {"content": content}, "finish_reason": "stop"}
+            response = io.BytesIO(json.dumps({"choices": [choice]}).encode())
+            with self.subTest(content=content), patch("urllib.request.urlopen", return_value=response):
+                r = Client(provider).complete({"id": "x/y"}, "hi", 10, None)
+                self.assertEqual(r["ok"], bool(expected))
+                self.assertEqual(r["text"], expected)
+                self.assertNotIn("hidden", str(r))
+
+    def test_malformed_message_fails_one_sample(self):
+        response = io.BytesIO(b'{"choices":[{"message":null,"finish_reason":"stop"}]}')
+        provider = {"api": "openai-completions", "baseUrl": "http://test/v1"}
+        with patch("urllib.request.urlopen", return_value=response) as request:
+            result = Client(provider).complete({"id": "x/y"}, "hi", 10, None)
+            self.assertEqual(result, {"ok": False, "error": "invalid_response"})
+            request.assert_called_once()
+
+    def test_unsupported_parameter_fails_without_request_or_fallback(self):
+        provider = {"api": "openai-completions", "baseUrl": "http://test/v1"}
+        model = {"id": "x/y", "compat": {"maxTokensField": "other"}}
+        with patch("urllib.request.urlopen") as request:
+            result = Client(provider).complete(model, "hi", 10, None)
+            self.assertEqual(result, {"ok": False, "error": "unsupported_max_tokens_field"})
+            request.assert_not_called()
 
     def test_http_error_does_not_leak_body(self):
         p = {"api": "openai-completions", "apiKey": "secret", "baseUrl": "http://test/v1"}

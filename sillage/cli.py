@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 
 from .core import (BlindtestError, ballot, collect, load_provider, read_json, reveal,
-                   select_models, submit, verify_public, write_json, family)
+                   select_models, submit, validate_plan, verify_public, write_json, family)
 from .fingerprint import train_command, predict_command
 
 
@@ -60,11 +60,8 @@ def main():
                 if a.limit_prompts < 1:
                     raise BlindtestError("limit-prompts 必须为正数")
                 prompts = prompts[:a.limit_prompts]
-            if a.repeats < 1 or a.max_tokens < 1 or a.timeout <= 0 or not 1 <= a.workers <= 16 or a.trials < 1 or a.min_interval < 0 or a.fail_fast < 0:
-                raise BlindtestError("repeats、max-tokens、timeout 必须为正数")
-            if a.temperature is not None and not 0 <= a.temperature <= 2:
-                raise BlindtestError("temperature 必须在 0 到 2 之间")
-            n = len(models)*len(prompts)*a.repeats*a.trials
+            n = validate_plan(models, prompts, a.repeats, a.max_tokens, a.temperature, a.timeout,
+                              a.workers, a.trials, a.min_interval, a.fail_fast)
             print(f"模型 {len(models)} · 题目 {len(prompts)} · 请求 {n} · 输出 token 配额上限 {n*a.max_tokens}")
             if not a.dry_run:
                 r = collect(a.run, provider, models, prompts, a.repeats, a.max_tokens,

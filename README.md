@@ -32,6 +32,8 @@ python3 -m sillage reveal runs/test
 
 `train` prints the fingerprint SHA-256 hash. For formal verification, record that hash before sampling and pass `--expect-hash <SHA256>` to `predict`. Fingerprint files cannot be overwritten in place; improved iterations must be evaluated on freshly sampled test sets.
 
+New fingerprints use v2. A probe counts toward `--min-samples` only if its answer shares character n-grams with the reference set. A tie for first place results in `unknown`. Existing v1 fingerprints retain their original scoring rules. Train to a new file to adopt v2.
+
 ### Manual Blind Evaluation
 
 ```bash
@@ -75,8 +77,10 @@ python3 -m sillage reveal runs/demo
 - **Credential handling**: `runs/` is git-ignored. Credentials are resolved in memory using `pi`'s `!command`, `$VAR`, `${VAR}`, and literal conventions without modifying `pi` configs or printing gateway error bodies.
 - **Scoring**:
   - `overall_accuracy`: Correct guesses divided by all planned trial packets (including completely failed or abstained packets).
+  - `overall_model_accuracy` includes all planned packets. `model_accuracy` covers packets with at least one valid answer. `request_success_rate` uses all planned requests.
   - Family accuracy, exact-model hit rate, guess coverage, request success rate, confusion matrix, uniform/majority baselines, and descriptive Wilson intervals are reported in `report.md` / `report.json`.
   - Automated `train` requires at least 2 valid reference replies per model per retained prompt; `predict` abstains unless at least `--min-samples` (default `6`) distinct valid prompts are present.
+  - Structured replies include only `text` and `output_text` parts. Explicit inline reasoning tags make a sample invalid. Each attempt is recorded in a private journal and consolidated into `private/data.json` upon completion.
   - Interrupted runs stay in `collecting` state and cannot be scored; start a fresh output directory to avoid mixing revealed data.
 
 ## Architecture
@@ -90,6 +94,7 @@ sillage/
 │   ├── __main__.py                  # `python3 -m sillage` entry point
 │   ├── cli.py                       # Subcommands: models, collect, view, ballot, train, predict, submit, reveal
 │   ├── core.py                      # Provider loading, paced sampling, blinding, commitments & scoring
+│   ├── sampling.py                  # Bounded request scheduling and private result journal
 │   ├── fingerprint.py               # Character 2-4-gram TF-IDF trainer, LOO weighting & predictor
 │   ├── prompts.json                 # Default 8-prompt manual blind-test set
 │   └── fingerprint_prompts.json     # Fixed probe set for automated text fingerprinting

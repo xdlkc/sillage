@@ -71,6 +71,30 @@ class FingerprintTests(unittest.TestCase):
         result = classify(public, self.model, 3)
         self.assertEqual(result["guesses"][0]["family"], "unknown")
 
+    def test_no_shared_ngrams_abstains_without_changing_legacy_predictions(self):
+        run = self.blind()
+        public = read_json(run / "blind.json")
+        for sample in public["endpoints"][0]["samples"]:
+            sample["answer"] = "🌍"
+        result = classify(public, self.model, 3)
+        self.assertEqual(result["guesses"][0]["family"], "unknown")
+        self.assertIsNone(result["guesses"][0]["model"])
+        alias = public["endpoints"][0]["alias"]
+        self.assertEqual(result["diagnostics"][alias]["valid_probes"], 0)
+        legacy = dict(self.model, algorithm="prompt-conditioned-char-tfidf-v1")
+        self.assertEqual(classify(public, legacy, 3)["guesses"][0]["model"], "a/one")
+        submit(run, result)
+        self.assertEqual(reveal(run)["overall_accuracy"], 5/6)
+
+    def test_identical_reference_answers_tie_and_abstain(self):
+        reference = load_reference(self.ref)
+        for row in reference["examples"]:
+            row["answer"] = row["prompt"]
+        public = read_json(self.blind() / "blind.json")
+        result = classify(public, fit(reference), 3)
+        self.assertTrue(all(g["family"] == "unknown" for g in result["guesses"]))
+        self.assertTrue(all(d["valid_probes"] == 3 for d in result["diagnostics"].values()))
+
     def test_no_global_one_to_one_matching(self):
         run = self.blind()
         public = read_json(run / "blind.json")

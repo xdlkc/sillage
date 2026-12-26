@@ -4,7 +4,7 @@ import time
 import unittest
 from pathlib import Path
 
-from sillage.core import collect, read_json
+from sillage.core import BlindtestError, ballot, collect, read_json, reveal, submit
 
 
 class TimedClient:
@@ -35,6 +35,49 @@ class PacingTests(unittest.TestCase):
         starts = sorted(TimedClient.starts)
         self.assertEqual(len(starts), 6)
         self.assertTrue(all(b-a >= 0.020 for a, b in zip(starts, starts[1:])))
+
+    def test_immediate_failures_cannot_drain_the_dispatch_queue(self):
+        with tempfile.TemporaryDirectory() as root:
+            run = Path(root)/"run"
+            manifest = collect(run, {}, [{"id": "a/x"}],
+                               [{"id": str(i), "text": "hi"} for i in range(100)],
+                               workers=3, fail_fast=1, client_factory=FailingClient,
+                               progress=lambda s: None)
+            self.assertLessEqual(manifest["attempted_requests"], 3)
+            self.assertEqual(manifest["attempted_requests"], len(FailingClient.starts))
+            guesses = dict(ballot(run), reviewer="test", method="fixture")
+            submit(run, guesses)
+            report = reveal(run)
+            self.assertEqual(report["planned_requests"], 100)
+            self.assertEqual(report["overall_model_accuracy"], 0)
+            self.assertEqual(report["request_success_rate"], 0)
+            self.assertIsNone(report["model_accuracy"])
+            self.assertFalse((run/"private/results.jsonl").exists())
+            self.assertEqual(len(read_json(run/"private/data.json")["results"]), 100)
+
+    def test_invalid_plan_rejected_before_any_collection(self):
+        with tempfile.TemporaryDirectory() as root:
+            run = Path(root)/"run"
+            for options in [dict(workers=17), dict(timeout=float("inf")),
+                            dict(min_interval=float("nan")), dict(temperature=float("nan"))]:
+                with self.subTest(options=options), self.assertRaises(BlindtestError):
+                    collect(run, {}, [{"id": "a/x"}], [{"id": "p", "text": "hi"}],
+                            client_factory=TimedClient, **options)
+                self.assertFalse(run.exists())
+
+    def test_interruption_preserves_unscorable_state(self):
+        def stop(_):
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as root:
+            run = Path(root)/"run"
+            with self.assertRaises(KeyboardInterrupt):
+                collect(run, {}, [{"id": "a/x"}], [{"id": "p", "text": "hi"}],
+                        client_factory=TimedClient, progress=stop)
+            self.assertEqual(read_json(run/"manifest.json")["state"], "collecting")
+            self.assertFalse((run/"blind.json").exists())
+            with self.assertRaises(BlindtestError):
+                ballot(run)
 
     def test_failure_stop_preserves_full_plan(self):
         with tempfile.TemporaryDirectory() as root:

@@ -32,6 +32,8 @@ python3 -m sillage reveal runs/test
 
 `train` 会输出指纹文件的 SHA-256 摘要。正式验收时应在采样前记录该值，并在 `predict` 中传入 `--expect-hash <SHA256>`。指纹文件不可原地覆盖；迭代改进后必须在全新采样的验收集上重测。
 
+新训练的指纹使用 v2。只有回答和参考集包含相同字符片段的题目才计入 `--min-samples`。最高分并列时返回 `unknown`。已有 v1 指纹沿用原来的判定规则。如需改用 v2，请将新指纹写入另一个文件。
+
 ### 人工盲测
 
 ```bash
@@ -75,8 +77,10 @@ python3 -m sillage reveal runs/demo
 - **凭据安全**：`runs/` 已被 Git 忽略。凭据仅在内存中按 `pi` 的 `!command`、`$VAR`、`${VAR}` 与字面值约定解析，不修改 `pi` 配置，不复制密钥，不输出网关错误正文。
 - **评分指标**：
   - `overall_accuracy`：正确猜测数 / 全部计划答卷数（全失败或弃答的答卷均保留在分母中）。
+  - `overall_model_accuracy` 以全部计划答卷为分母。`model_accuracy` 只统计至少有一份有效回答的答卷。`request_success_rate` 以全部计划请求数为分母。
   - 报告同时展示家族准确率、具体模型命中率、猜测覆盖率、请求成功率、混淆矩阵、均匀随机 / 多数类基线及描述性 Wilson 区间。
   - `train` 要求每个模型每道保留探针至少 2 份有效参考回答；`predict` 默认至少需要 `--min-samples`（默认 `6`）道不同有效探针，否则弃答。
+  - 结构化回复只保留 `text` 和 `output_text` 文本块。正文混入显式推理标签时，该样本记为无效。每次实际请求的结果先写入私有日志，采样完成后合并到 `private/data.json`。
   - 采样中断后场次保持 `collecting` 状态且不可评分；新建目录重跑以避免混入已揭晓数据。
 
 ## 目录结构
@@ -90,6 +94,7 @@ sillage/
 │   ├── __main__.py                  # `python3 -m sillage` 入口
 │   ├── cli.py                       # 子命令：models、collect、view、ballot、train、predict、submit、reveal
 │   ├── core.py                      # Provider 加载、节流采样、盲法承诺与评分报告
+│   ├── sampling.py                  # 有界并发调度和私有结果日志
 │   ├── fingerprint.py               # 字符 2-4 元组 TF-IDF 训练、留一法加权与预测
 │   ├── prompts.json                 # 默认 8 题人工盲测题库
 │   └── fingerprint_prompts.json     # 自动文本指纹固定探针集

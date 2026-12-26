@@ -7,7 +7,8 @@ import unicodedata
 
 from .core import BlindtestError, digest, family, read_json, verify_public, write_json
 
-ALGORITHM = "prompt-conditioned-char-tfidf-v1"
+LEGACY_ALGORITHM = "prompt-conditioned-char-tfidf-v1"
+ALGORITHM = "prompt-conditioned-char-tfidf-v2"
 
 
 def features(text):
@@ -17,7 +18,11 @@ def features(text):
 
 
 def vector(text, idf):
-    values = {k: (1 + math.log(v)) * idf[k] for k, v in features(text).items() if k in idf}
+    return _normalize(features(text), idf)
+
+
+def _normalize(counts, idf):
+    values = {k: (1 + math.log(v)) * idf[k] for k, v in counts.items() if k in idf}
     norm = math.sqrt(sum(v*v for v in values.values()))
     return {k: v/norm for k, v in values.items()} if norm else {}
 
@@ -42,11 +47,13 @@ def load_reference(run):
 def fit(reference):
     examples = reference["examples"]
     models = sorted(reference["candidate_models"])
-    if len(models) < 2:
-        raise BlindtestError("指纹训练至少需要两个候选模型")
+    if len(set(models)) != len(models) or len(models) < 2:
+        raise BlindtestError("指纹训练至少需要两个候选模型，且 ID 不能重复")
     prompts = {}
     grouped = defaultdict(lambda: defaultdict(list))
     for e in examples:
+        if e["model"] not in models:
+            raise BlindtestError("参考样本包含未声明的候选模型")
         pid = e["prompt_id"]
         if pid in prompts and prompts[pid] != e["prompt"]:
             raise BlindtestError("同一 prompt_id 对应不同题目")
@@ -58,17 +65,23 @@ def fit(reference):
         raise BlindtestError("至少3道完整参考探针，每道每个模型至少2份有效回答；请增加参考采样")
     probes = {}
     for pid, by_model in sorted(retained.items()):
-        documents = [text for rows in by_model.values() for text in rows]
-        df = Counter(k for text in documents for k in features(text).keys())
+        # Extract n-grams once per answer and reuse them for document frequency and TF-IDF.
+        documents = [(m, features(text)) for m in models for text in by_model[m]]
+        df = Counter(k for _, counts in documents for k in counts)
         idf = {k: math.log((1+len(documents))/(1+count)) + 1 for k, count in df.items()}
-        vectors = {m: [vector(t, idf) for t in by_model[m]] for m in models}
-        margins, hits = [], []
-        for model in models:
-            for i, v in enumerate(vectors[model]):
-                same = max(cosine(v, other) for j, other in enumerate(vectors[model]) if j != i)
-                rival = max(cosine(v, other) for m in models if m != model for other in vectors[m])
-                margins.append(same-rival)
-                hits.append(same > rival)
+        vectors = [(m, _normalize(counts, idf)) for m, counts in documents]
+        # A pair is either a same-model match or a rival for both endpoints.
+        same = [0.0] * len(vectors)
+        rivals = [0.0] * len(vectors)
+        for i, (model, v) in enumerate(vectors):
+            for j in range(i):
+                other, ref = vectors[j]
+                nearest = same if model == other else rivals
+                similarity = cosine(v, ref)
+                nearest[i] = max(nearest[i], similarity)
+                nearest[j] = max(nearest[j], similarity)
+        margins = [a-b for a, b in zip(same, rivals)]
+        hits = [margin > 0 for margin in margins]
         # Fixed formula. Weight uses only leave-one-out reference separation.
         weight = max(0.1, min(1.0, sum(margins)/len(margins) + 0.25))
         probes[pid] = {"prompt": prompts[pid], "answers": dict(by_model), "idf": idf,
@@ -79,8 +92,31 @@ def fit(reference):
             "limitations": "固定候选与固定探针；只用最终文本。参考LOO是开发诊断，不是盲测成绩。"}
 
 
+def _scores(per_probe, fingerprint):
+    models = fingerprint["models"]
+    weights = {p: fingerprint["probes"][p]["weight"] for p in per_probe}
+    if fingerprint["algorithm"] == LEGACY_ALGORITHM:
+        # Preserve the exact v1 accumulation order, even for near ties.
+        scores = {m: 0.0 for m in models}
+        total = sum(weights.values())
+        for pid, repeats in per_probe.items():
+            for m in models:
+                scores[m] += weights[pid] * sum(r[m] for r in repeats) / len(repeats)
+        return {m: value/total if total else 0 for m, value in scores.items()}
+
+    total = math.fsum(weights.values())
+    if not total:
+        return {m: 0.0 for m in models}
+    return {
+        m: math.fsum(weights[p] * math.fsum(r[m] for r in repeats) / len(repeats)
+                     for p, repeats in per_probe.items()) / total
+        for m in models
+    }
+
+
 def classify(public, fingerprint, min_samples=6):
-    if fingerprint["algorithm"] != ALGORITHM:
+    algorithm = fingerprint["algorithm"]
+    if algorithm not in (LEGACY_ALGORITHM, ALGORITHM):
         raise BlindtestError("未知指纹算法版本")
     if min_samples < 1 or min_samples > len(fingerprint["probes"]):
         raise BlindtestError("min-samples 超出指纹探针数量")
@@ -101,22 +137,31 @@ def classify(public, fingerprint, min_samples=6):
                 raise BlindtestError("探针正文与参考库不同；禁止仅凭相同ID匹配")
             if sample["ok"]:
                 v = vector(sample["answer"], probe["idf"])
+                if algorithm == ALGORITHM and not v:
+                    continue
                 per_probe[pid].append({m: max(cosine(v, ref) for ref in vectors[pid][m]) for m in models})
-        scores = {m: 0.0 for m in models}
-        total_weight = sum(fingerprint["probes"][p]["weight"] for p in per_probe)
-        for pid, repeats in per_probe.items():
-            for m in models:
-                scores[m] += fingerprint["probes"][pid]["weight"] * sum(r[m] for r in repeats)/len(repeats)
-        scores = {m: v/total_weight if total_weight else 0 for m, v in scores.items()}
+        scores = _scores(per_probe, fingerprint)
         ranking = sorted(scores, key=lambda m: (-scores[m], m))
-        enough = len(per_probe) >= min_samples
-        winner = ranking[0] if enough else None
+        margin = scores[ranking[0]] - scores[ranking[1]]
+        winner = ranking[0]
+        reason = f"匹配 {len(per_probe)} 道有效探针。"
+        if len(per_probe) < min_samples:
+            winner = None
+            reason += "有效探针不足，弃答。"
+        elif algorithm == ALGORITHM and math.isclose(margin, 0.0, abs_tol=1e-12):
+            winner = None
+            reason += "最高分并列，弃答。"
+        if algorithm == LEGACY_ALGORITHM:
+            reason = f"匹配 {len(per_probe)} 道有效探针；"
         guesses.append({"alias": endpoint["alias"], "family": family(winner) if winner else "unknown",
                         "model": winner, "confidence": None,
-                        "reason": f"匹配 {len(per_probe)} 道有效探针；文本相似度分数不等于正确概率。"})
+                        "reason": reason + "文本相似度分数不等于正确概率。"})
         diagnostics[endpoint["alias"]] = {"valid_probes": len(per_probe), "scores": scores,
-                                         "margin": scores[ranking[0]]-scores[ranking[1]]}
-    return {"reviewer": ALGORITHM, "method": "按探针匹配字符2–4元组TF-IDF余弦相似度；参考集留一法加权；逐答卷独立分类，无一一配对约束。",
+                                         "margin": margin}
+    method = ("按探针匹配字符2–4元组TF-IDF余弦相似度；参考集留一法加权；逐答卷独立分类，无一一配对约束。"
+              if algorithm == LEGACY_ALGORITHM else
+              "按探针匹配字符2–4元组TF-IDF余弦相似度。参考集留一法加权，跳过无重合文本，最高分并列时弃答。")
+    return {"reviewer": algorithm, "method": method,
             "classifier_digest": digest(fingerprint), "min_samples": min_samples,
             "guesses": guesses, "diagnostics": diagnostics}
 

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime as dt
 import fcntl
 import hashlib
@@ -17,6 +16,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+
+from .sampling import record_results, run_jobs
 
 
 class BlindtestError(Exception):
@@ -118,6 +119,23 @@ def redact(text, model_ids=()):
     return text
 
 
+def final_text(message):
+    """Extract only final user-facing text from a chat completion."""
+    if not isinstance(message, dict):
+        raise ValueError("invalid message")
+    content = message.get("content")
+    if isinstance(content, list):
+        # Some providers interleave reasoning or tool blocks carrying a text field.
+        content = "".join(part["text"] for part in content
+                          if isinstance(part, dict) and part.get("type") in ("text", "output_text"))
+    if not isinstance(content, str):
+        return ""
+    # Never persist an incomplete or ambiguous inline reasoning block.
+    if re.search(r"</?(?:think|thinking|analysis)(?:\s[^>]*)?>", content, re.I):
+        return ""
+    return content
+
+
 class Client:
     def __init__(self, provider, timeout=90):
         self.provider = provider
@@ -137,7 +155,7 @@ class Client:
             headers["Authorization"] = "Bearer " + key
         field = model.get("compat", {}).get("maxTokensField", "max_tokens")
         if field not in {"max_tokens", "max_completion_tokens"}:
-            raise BlindtestError("不支持该 maxTokensField")
+            return {"ok": False, "error": "unsupported_max_tokens_field"}
         payload = {"model": model["id"], "stream": False,
                    "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
                    field: max_tokens}
@@ -150,12 +168,10 @@ class Client:
             with urllib.request.urlopen(req, timeout=self.timeout) as res:
                 data = json.load(res)
             choice = data["choices"][0]
-            content = choice["message"].get("content")
-            if isinstance(content, list):
-                content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+            content = final_text(choice["message"])
             finish = choice.get("finish_reason")
-            result = {"ok": isinstance(content, str) and bool(content.strip()) and finish == "stop",
-                      "text": content if isinstance(content, str) else "",
+            result = {"ok": bool(content.strip()) and finish == "stop",
+                      "text": content,
                       "finish_reason": finish, "usage": data.get("usage", {}),
                       "reported_model": data.get("model"), "latency_seconds": round(time.monotonic() - start, 3)}
             if not result["ok"]:
@@ -184,14 +200,33 @@ def select_models(provider, ids=None, per_family=False):
     return list(models)
 
 
+def validate_plan(models, prompts, repeats, max_tokens, temperature, timeout, workers, trials,
+                  min_interval, fail_fast):
+    for rows, label in [(models, "模型"), (prompts, "题目")]:
+        if not rows or any(not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                           or not row["id"].strip() for row in rows):
+            raise BlindtestError(f"{label}列表和 ID 不能为空")
+        if len({row["id"] for row in rows}) != len(rows):
+            raise BlindtestError(f"{label} ID 必须唯一")
+    if any(not isinstance(p.get("text"), str) or not p["text"].strip() for p in prompts):
+        raise BlindtestError("题目正文不能为空")
+    if min(repeats, max_tokens, trials) < 1 or not math.isfinite(timeout) or timeout <= 0:
+        raise BlindtestError("repeats、max-tokens、trials 和 timeout 必须是有限正数")
+    if not 1 <= workers <= 16:
+        raise BlindtestError("workers 必须在 1 到 16 之间")
+    if not math.isfinite(min_interval) or min_interval < 0 or fail_fast < 0:
+        raise BlindtestError("min-interval 和 fail-fast 必须是有限非负数")
+    if temperature is not None and not 0 <= temperature <= 2:
+        raise BlindtestError("temperature 必须在 0 到 2 之间")
+    return len(models) * len(prompts) * repeats * trials
+
+
 def collect(run, provider, models, prompts, repeats=1, max_tokens=2048, temperature=None,
             timeout=90, progress=print, client_factory=Client, workers=1, trials=1, reference=False,
             min_interval=0, fail_fast=0):
     run = Path(run)
-    if not models or not prompts or repeats < 1 or max_tokens < 1 or workers < 1 or trials < 1 or min_interval < 0 or fail_fast < 0:
-        raise BlindtestError("模型、题目不能为空，重复次数和 token 上限必须为正数")
-    if len({p["id"] for p in prompts}) != len(prompts):
-        raise BlindtestError("题目 ID 必须唯一")
+    planned = validate_plan(models, prompts, repeats, max_tokens, temperature, timeout, workers,
+                            trials, min_interval, fail_fast)
     if run.exists():
         raise BlindtestError("场次目录已存在；请换一个新目录，避免覆盖盲测记录")
     run.mkdir(parents=True, mode=0o700)
@@ -210,7 +245,7 @@ def collect(run, provider, models, prompts, repeats=1, max_tokens=2048, temperat
                 "trials": trials, "workers": workers, "purpose": "reference" if reference else "blind",
                 "min_interval": min_interval, "fail_fast": fail_fast,
                 "system_prompt": SYSTEM, "truth_source": "pi gateway route labels; not independently verified model identity",
-                "planned_requests": len(mapping) * len(prompts) * repeats}
+                "planned_requests": planned}
     write_json(run / "manifest.json", manifest)
     write_json(run / "private" / "data.json", private)
     jobs = [(a, p, r) for a in mapping for p in prompts for r in range(1, repeats + 1)]
@@ -223,7 +258,7 @@ def collect(run, provider, models, prompts, repeats=1, max_tokens=2048, temperat
         gate = threading.Lock()
         abort = threading.Event()
         next_start = 0.0
-        consecutive_errors = 0
+
         def execute(job):
             nonlocal next_start
             alias, prompt, repeat = job
@@ -237,29 +272,22 @@ def collect(run, provider, models, prompts, repeats=1, max_tokens=2048, temperat
                     return job, {"ok": False, "error": "stopped_after_errors", "attempted": False}
                 next_start = time.monotonic()+min_interval
             return job, {**client.complete(mapping[alias], prompt["text"], max_tokens, temperature), "attempted": True}
-        def results():
-            if workers == 1:
-                yield from map(execute, jobs)
-            else:
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    futures = [pool.submit(execute, job) for job in jobs]
-                    for future in as_completed(futures):
-                        yield future.result()
-        for i, ((alias, prompt, repeat), result) in enumerate(results(), 1):
-            if result.get("attempted", True):
-                consecutive_errors = 0 if result["ok"] else consecutive_errors + 1
-                if fail_fast and consecutive_errors >= fail_fast and not abort.is_set():
-                    abort.set()
-                    progress(f"连续失败达到 {fail_fast} 次，停止新请求；未执行样本仍计入计划分母。")
-            private["results"].append({"alias": alias, "prompt_id": prompt["id"], "repeat": repeat, **result})
-            write_json(run / "private" / "data.json", private)
-            sample = {"prompt_id": prompt["id"], "prompt": prompt["text"], "repeat": repeat, "ok": result["ok"]}
-            if result["ok"]:
-                sample["answer"] = redact(result["text"], public["candidate_models"])
-            else:
-                sample["error"] = "该样本不可用于判断（失败、截断或空回答）"
-            grouped[alias].append(sample)
-            progress(f"采样 {i}/{len(jobs)} · {'有效' if result['ok'] else '无效'}")
+
+        journal = run / "private" / "results.jsonl"
+        with contextlib.closing(run_jobs(execute, jobs, workers, abort)) as results:
+            records = record_results(journal, results, fail_fast, abort, progress)
+            for i, (prompt, result) in enumerate(records, 1):
+                private["results"].append(result)
+                sample = {"prompt_id": prompt["id"], "prompt": prompt["text"],
+                          "repeat": result["repeat"], "ok": result["ok"]}
+                if result["ok"]:
+                    sample["answer"] = redact(result["text"], public["candidate_models"])
+                else:
+                    sample["error"] = "该样本不可用于判断（失败、截断或空回答）"
+                grouped[result["alias"]].append(sample)
+                progress(f"采样 {i}/{len(jobs)} · {'有效' if result['ok'] else '无效'}")
+        write_json(run / "private" / "data.json", private)
+        journal.unlink()
         for a in sorted(mapping):
             rng.shuffle(grouped[a])
             public["endpoints"].append({"alias": a, "samples": grouped[a]})
@@ -286,7 +314,7 @@ def verify_public(run):
     run = Path(run)
     manifest = read_json(run / "manifest.json")
     if manifest["state"] not in {"collected", "submitted", "revealed"}:
-        raise BlindtestError("场次尚未完成采样；可检查 private 中的已保存结果")
+        raise BlindtestError("当前场次不是已完成的盲测，请用 status 检查状态")
     public = read_json(run / "blind.json")
     if digest(public) != manifest["public_digest"]:
         raise BlindtestError("匿名答卷已修改，无法继续评分")
@@ -368,6 +396,7 @@ def reveal(run):
         n = sum(r["eligible"] for r in rows)
         correct = sum(r["family_correct"] for r in rows)
         answered = sum(r["eligible"] and r["guess_family"] != "unknown" for r in rows)
+        exact = sum(r["model_correct"] for r in rows)
         report = {"truth_source": manifest["truth_source"], "reviewer": guesses["reviewer"], "method": guesses["method"],
                   "planned_requests": manifest["planned_requests"], "successful_requests": manifest["successful_requests"],
                   "eligible_endpoints": n, "total_endpoints": len(rows), "family_correct": correct,
@@ -377,7 +406,10 @@ def reveal(run):
                   "uniform_random_baseline": 1/len(public["candidate_families"]),
                   "majority_baseline": max(counts.values())/n if n else None,
                   "descriptive_wilson_95": wilson(correct, n),
-                  "model_correct": sum(r["model_correct"] for r in rows), "confusion": confusion, "rows": rows,
+                  "model_correct": exact, "model_accuracy": exact/n if n else None,
+                  "overall_model_accuracy": exact/len(rows) if rows else None,
+                  "request_success_rate": manifest["successful_requests"]/manifest["planned_requests"],
+                  "confusion": confusion, "rows": rows,
                   "limitation": "小样本探索；Wilson 区间仅作描述，同家族/同题目可能相关。网关标签不等于真实上游身份。"}
         write_json(run / "report.json", report)
         manifest.update(state="revealed")
@@ -387,15 +419,27 @@ def reveal(run):
 
 
 def report_markdown(r):
-    acc = f"{r['family_accuracy']:.1%}" if r["family_accuracy"] is not None else "不可评分"
-    lines = ["# 模型身份盲测", "", f"家族命中：{r['family_correct']}/{r['eligible_endpoints']}（{acc}）。",
-             f"全部计划答卷命中率：{r['family_correct']}/{r['total_endpoints']}（{r.get('overall_accuracy', 0):.1%}），无效或弃答也计入分母。",
-             f"有效请求：{r['successful_requests']}/{r['planned_requests']}；可评分端点：{r['eligible_endpoints']}/{r['total_endpoints']}。",
-             f"均匀随机猜测基线：{r['uniform_random_baseline']:.1%}。", "", r["limitation"], "",
-             "| 匿名编号 | 网关模型标签 | 猜测家族 | 命中 | 有效样本 |", "|---|---|---|---|---|"]
+    def percent(value):
+        return f"{value:.1%}" if value is not None else "不可评分"
+
+    lines = ["# 模型身份盲测", "",
+             f"全部计划答卷家族命中率：{r['family_correct']}/{r['total_endpoints']}（{percent(r['overall_accuracy'])}），无效或弃答也计入分母。",
+             f"全部计划答卷模型命中率：{r['model_correct']}/{r['total_endpoints']}（{percent(r['overall_model_accuracy'])}）。",
+             f"有效请求：{r['successful_requests']}/{r['planned_requests']}（{percent(r['request_success_rate'])}）。",
+             f"可评分答卷：{r['eligible_endpoints']}/{r['total_endpoints']}。家族命中率 {percent(r['family_accuracy'])}，模型命中率 {percent(r['model_accuracy'])}，猜测覆盖率 {percent(r['guess_coverage'])}。",
+             f"均匀随机基线 {percent(r['uniform_random_baseline'])}，多数类基线 {percent(r['majority_baseline'])}。"]
+    if interval := r["descriptive_wilson_95"]:
+        lines.append(f"可评分答卷家族命中率的描述性 95% Wilson 区间为 {percent(interval[0])} 至 {percent(interval[1])}。")
+    lines += ["", r["limitation"], "",
+              "| 匿名编号 | 网关模型标签 | 猜测家族 | 猜测模型 | 家族命中 | 有效样本 |", "|---|---|---|---|---|---|"]
     for row in r["rows"]:
         verdict = ("是" if row["family_correct"] else "否") if row["eligible"] else "未评分"
-        lines.append(f"| {row['alias']} | {row['model']} | {row['guess_family']} | {verdict} | {row['valid_samples']}/{row['total_samples']} |")
+        lines.append(f"| {row['alias']} | {row['model']} | {row['guess_family']} | {row['guess_model'] or 'unknown'} | {verdict} | {row['valid_samples']}/{row['total_samples']} |")
+    if r["confusion"]:
+        lines += ["", "## 可评分答卷的家族混淆统计", "", "| 配置家族 | 猜测家族 | 答卷数 |", "|---|---|---|"]
+        for actual, guesses in sorted(r["confusion"].items()):
+            for guessed, count in sorted(guesses.items()):
+                lines.append(f"| {actual} | {guessed} | {count} |")
     lines += ["", f"评审者：{r['reviewer']}", "", f"判断方式：{r['method']}", "",
               "本结果验证对配置标签的识别能力，不构成模型来源证明。unknown 按未命中计入总体准确率。"]
     return "\n".join(lines) + "\n"
